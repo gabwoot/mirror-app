@@ -1,4 +1,6 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
+import { useAuth, AccountBar, SavedList, reviveResult, saveAnalysis } from "./account.jsx";
+import { api } from "./lib/api.js";
 
 // ── Parsing ──────────────────────────────────────────────────────────────────
 function parseWhatsApp(text) {
@@ -799,21 +801,57 @@ function Mixtape({ data }) {
 }
 
 // ── Paywall ───────────────────────────────────────────────────────────────────
+// Payment happens in a new tab so the analysis (which only exists in this tab's
+// memory) is never lost. This tab then waits for the server to confirm payment.
 function Paywall({ onUnlock }) {
-  const STRIPE_SUBSCRIPTION = "https://buy.stripe.com/aFa3co5V03kggnDflo4Vy00";
-  const STRIPE_ONE_TIME = "https://buy.stripe.com/aFa28k97ccUQ2wNgps4Vy01";
-  const PROMO_CODE = "MIRROR2026";
-  const [code, setCode] = useState("");
+  const { enabled, user, openAuth, refreshSubscription } = useAuth();
+  const [busy, setBusy] = useState("");
+  const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState("");
-  const [showCode, setShowCode] = useState(false);
+  const [fallbackUrl, setFallbackUrl] = useState("");
+  const timer = useRef(null);
+  useEffect(() => () => clearInterval(timer.current), []);
 
-  const handleCode = () => {
-    if (code.trim().toUpperCase() === PROMO_CODE) {
-      onUnlock();
-    } else {
-      setError("That code isn't valid. Try again.");
-      setTimeout(() => setError(""), 2000);
+  const poll = (check) => {
+    clearInterval(timer.current);
+    setWaiting(true);
+    let tries = 0;
+    timer.current = setInterval(async () => {
+      tries++;
+      let done = false;
+      try { done = await check(); } catch { /* keep trying */ }
+      if (done) { clearInterval(timer.current); setWaiting(false); }
+      else if (tries > 80) {
+        clearInterval(timer.current); setWaiting(false);
+        setError("Still waiting for payment confirmation. If you paid, give it a minute and reload.");
+      }
+    }, 3000);
+  };
+
+  const startCheckout = async (plan) => {
+    setError(""); setFallbackUrl("");
+    if (!enabled) { setError("Payments aren't configured yet."); return; }
+    if (plan === "subscription" && !user) { openAuth(); return; }
+    setBusy(plan);
+    // Open the tab inside the click handler so popup blockers allow it.
+    const tab = window.open("", "_blank");
+    try {
+      const { url, sessionId } = await api("/api/create-checkout", { method: "POST", body: { plan } });
+      if (tab) tab.location.href = url; else setFallbackUrl(url);
+      if (plan === "subscription") {
+        poll(() => refreshSubscription());
+      } else {
+        poll(async () => {
+          const { paid } = await api(`/api/claim?session_id=${encodeURIComponent(sessionId)}`);
+          if (paid) onUnlock();
+          return paid;
+        });
+      }
+    } catch (e) {
+      tab?.close();
+      setError(e.message);
     }
+    setBusy("");
   };
 
   return (
@@ -842,92 +880,71 @@ function Paywall({ onUnlock }) {
         Friction & Repair, Communication Fingerprint, Silence Map, and your Mixtape are waiting.
       </div>
 
-      {/* Subscription — primary */}
-      <a
-        href={STRIPE_SUBSCRIPTION}
-        target="_blank"
-        rel="noopener noreferrer"
-        style={{
-          display: "block",
-          background: "#e8c547", color: "#000",
-          borderRadius: 8, padding: "13px 32px",
-          fontSize: 15, fontWeight: 700,
-          textDecoration: "none", letterSpacing: 0.3,
-          marginBottom: 8,
-        }}
-      >
-        Unlimited Access Monthly Subscription — $11.99/mo
-      </a>
-      <div style={{ fontSize: 11, color: "#444", marginBottom: 20 }}>unlimited analyses · cancel anytime · no data stored</div>
-
-      {/* Divider */}
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 20 }}>
-        <div style={{ flex: 1, height: 1, background: "#222" }} />
-        <span style={{ fontSize: 11, color: "#444", fontFamily: "monospace" }}>or</span>
-        <div style={{ flex: 1, height: 1, background: "#222" }} />
-      </div>
-
-      {/* One-time — secondary */}
-      <a
-        href={STRIPE_ONE_TIME}
-        target="_blank"
-        rel="noopener noreferrer"
-        style={{
-          display: "block",
-          background: "transparent", color: "#f0ece4",
-          border: "1px solid #444",
-          borderRadius: 8, padding: "13px 32px",
-          fontSize: 14, fontWeight: 600,
-          textDecoration: "none", letterSpacing: 0.2,
-          marginBottom: 8,
-        }}
-      >
-        One Time, One Chat, Full Access — $4.99
-      </a>
-      <div style={{ fontSize: 11, color: "#444", marginBottom: 24 }}>this chat only · no subscription · no data stored</div>
-
-      {/* Promo code */}
-      {!showCode ? (
-        <button
-          onClick={() => setShowCode(true)}
-          style={{ background: "none", border: "none", color: "#333", fontSize: 11, cursor: "pointer", textDecoration: "underline" }}
-        >
-          Have a promo code?
-        </button>
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleCode()}
-              placeholder="Enter code"
-              style={{
-                background: "#111", border: "1px solid #333", color: "#fff",
-                borderRadius: 6, padding: "8px 12px", fontSize: 13,
-                fontFamily: "monospace", letterSpacing: 1, width: 140,
-                outline: "none",
-              }}
-            />
-            <button
-              onClick={handleCode}
-              style={{
-                background: "#222", border: "1px solid #333", color: "#888",
-                borderRadius: 6, padding: "8px 14px", fontSize: 12, cursor: "pointer",
-              }}
-            >
-              Apply
-            </button>
-          </div>
-          {error && <div style={{ fontSize: 11, color: "#e85447" }}>{error}</div>}
+      {waiting ? (
+        <div style={{ color: "#e8c547", fontSize: 14, lineHeight: 1.6, padding: "12px 0" }}>
+          Waiting for your payment…<br />
+          <span style={{ fontSize: 12, color: "#666" }}>Finish checking out in the other tab. This page unlocks on its own.</span>
         </div>
+      ) : (
+        <>
+          {/* Subscription — primary */}
+          <button
+            onClick={() => startCheckout("subscription")}
+            disabled={!!busy}
+            style={{
+              display: "block", width: "100%", border: "none", cursor: "pointer",
+              background: "#e8c547", color: "#000",
+              borderRadius: 8, padding: "13px 32px",
+              fontSize: 15, fontWeight: 700, letterSpacing: 0.3,
+              marginBottom: 8,
+            }}
+          >
+            {busy === "subscription" ? "Opening checkout…" : "Unlimited Access Monthly Subscription — $11.99/mo"}
+          </button>
+          <div style={{ fontSize: 11, color: "#444", marginBottom: 20 }}>
+            unlimited analyses · cancel anytime · free account required
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 20 }}>
+            <div style={{ flex: 1, height: 1, background: "#222" }} />
+            <span style={{ fontSize: 11, color: "#444", fontFamily: "monospace" }}>or</span>
+            <div style={{ flex: 1, height: 1, background: "#222" }} />
+          </div>
+
+          {/* One-time — secondary, no account needed */}
+          <button
+            onClick={() => startCheckout("one_time")}
+            disabled={!!busy}
+            style={{
+              display: "block", width: "100%", cursor: "pointer",
+              background: "transparent", color: "#f0ece4",
+              border: "1px solid #444",
+              borderRadius: 8, padding: "13px 32px",
+              fontSize: 14, fontWeight: 600, letterSpacing: 0.2,
+              marginBottom: 8,
+            }}
+          >
+            {busy === "one_time" ? "Opening checkout…" : "One Time, One Chat, Full Access — $4.99"}
+          </button>
+          <div style={{ fontSize: 11, color: "#444", marginBottom: 8 }}>
+            this chat only · no account needed · nothing saved
+          </div>
+        </>
       )}
+
+      {fallbackUrl && (
+        <a href={fallbackUrl} target="_blank" rel="noopener noreferrer"
+          style={{ display: "block", marginTop: 12, color: "#e8c547", fontSize: 13 }}>
+          Your browser blocked the checkout tab. Tap here to continue to payment.
+        </a>
+      )}
+      {error && <div style={{ fontSize: 12, color: "#e85447", marginTop: 12 }}>{error}</div>}
     </div>
   );
 }
 
 // ── Upload Screen ─────────────────────────────────────────────────────────────
-function UploadScreen({ onAnalyze }) {
+function UploadScreen({ onAnalyze, onOpenSaved }) {
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -939,7 +956,7 @@ function UploadScreen({ onAnalyze }) {
     try {
       let text = "";
       if (file.name.endsWith(".zip")) {
-        const JSZip = (await import("https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js")).default;
+        const { default: JSZip } = await import("jszip");
         const zip = await JSZip.loadAsync(file);
         const chatFile = Object.values(zip.files).find((f) => f.name.endsWith(".txt"));
         if (!chatFile) throw new Error("No .txt file found in zip");
@@ -1031,6 +1048,8 @@ function UploadScreen({ onAnalyze }) {
           </div>
         ))}
       </div>
+
+      <SavedList onOpen={onOpenSaved} />
     </div>
   );
 }
@@ -1090,7 +1109,7 @@ function reframeAffection(type) {
 }
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
-function Dashboard({ data, onReset }) {
+function Dashboard({ data, onReset, initiallyUnlocked = false, alreadySaved = false }) {
   const {
     nameA, nameB, labelA, labelB,
     totalMessages, countA, countB,
@@ -1105,7 +1124,23 @@ function Dashboard({ data, onReset }) {
   } = data;
 
   const [relType, setRelType] = useState("romantic");
-  const [unlocked, setUnlocked] = useState(false);
+  const { user, subscribed, openAuth } = useAuth();
+  // Members with an active subscription are unlocked automatically. Guests unlock
+  // for this analysis only, and the state resets when they start a new one.
+  const [guestUnlocked, setGuestUnlocked] = useState(initiallyUnlocked);
+  const unlocked = subscribed || guestUnlocked;
+  const [saveState, setSaveState] = useState(alreadySaved ? "saved" : "idle");
+
+  const handleSave = async () => {
+    if (!user) { openAuth(); return; }
+    setSaveState("saving");
+    try {
+      await saveAnalysis({ user, data, unlocked });
+      setSaveState("saved");
+    } catch {
+      setSaveState("error");
+    }
+  };
 
   const peakHour = byHour.indexOf(Math.max(...byHour));
   const peakLabel = peakHour === 0 ? "midnight" : peakHour < 12 ? `${peakHour}am` : peakHour === 12 ? "noon" : `${peakHour - 12}pm`;
@@ -1133,6 +1168,19 @@ function Dashboard({ data, onReset }) {
           </div>
           <button onClick={onReset} style={{ background: "none", border: "1px solid #222", color: "#555", borderRadius: 8, padding: "8px 14px", cursor: "pointer", fontSize: 12 }}>
             ← New
+          </button>
+        </div>
+
+        <div style={{ marginBottom: 20 }}>
+          <button
+            onClick={handleSave}
+            disabled={saveState === "saving" || saveState === "saved"}
+            style={{ background: "none", border: "1px solid #222", color: saveState === "error" ? "#e85447" : "#777", borderRadius: 8, padding: "6px 12px", cursor: "pointer", fontSize: 12 }}
+          >
+            {saveState === "saved" ? "✓ Saved to your account"
+              : saveState === "saving" ? "Saving…"
+              : saveState === "error" ? "Couldn't save, try again"
+              : user ? "Save to my account" : "Log in to save this analysis"}
           </button>
         </div>
 
@@ -1273,13 +1321,13 @@ function Dashboard({ data, onReset }) {
               background: "linear-gradient(to bottom, transparent 0%, #080808 40%)",
               zIndex: 10,
             }}>
-              <Paywall onUnlock={() => setUnlocked(true)} />
+              <Paywall onUnlock={() => setGuestUnlocked(true)} />
             </div>
           )}
         </div>
 
         <div style={{ marginTop: 40, textAlign: "center", fontSize: 11, color: "#2a2a2a", fontFamily: "monospace" }}>
-          processed locally · nothing left this device · mirror/exhaust v0.4
+          analyzed in your browser · your chat text never leaves this device · mirror/exhaust v0.4
         </div>
       </div>
     </div>
@@ -1287,9 +1335,50 @@ function Dashboard({ data, onReset }) {
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
+function PaymentDone({ onContinue }) {
+  return (
+    <div style={{
+      minHeight: "100vh", background: "#080808", color: "#fff", display: "flex",
+      flexDirection: "column", alignItems: "center", justifyContent: "center",
+      padding: 24, textAlign: "center", fontFamily: "'DM Sans', sans-serif",
+    }}>
+      <div style={{ fontSize: 40, marginBottom: 16 }}>✓</div>
+      <div style={{ fontSize: 22, fontWeight: 700, marginBottom: 12 }}>Payment received</div>
+      <div style={{ fontSize: 14, color: "#888", maxWidth: 360, lineHeight: 1.7, marginBottom: 28 }}>
+        Go back to the tab where your analysis is open. It unlocks on its own within a few seconds,
+        and you can close this one.
+      </div>
+      <button onClick={onContinue} style={{ background: "none", border: "1px solid #333", color: "#777", borderRadius: 8, padding: "10px 18px", cursor: "pointer", fontSize: 13 }}>
+        Start a new analysis here instead
+      </button>
+    </div>
+  );
+}
+
 export default function App() {
   const [result, setResult] = useState(null);
-  return result
-    ? <Dashboard data={result} onReset={() => setResult(null)} />
-    : <UploadScreen onAnalyze={setResult} />;
+  const [saved, setSaved] = useState(null); // { unlocked } when a saved analysis is open
+  const [checkout, setCheckout] = useState(() => new URLSearchParams(window.location.search).get("checkout"));
+
+  const clearCheckout = () => {
+    window.history.replaceState({}, "", window.location.pathname);
+    setCheckout(null);
+  };
+  // A cancelled checkout just lands back on the normal app; tidy the URL.
+  useEffect(() => { if (checkout && checkout !== "done") clearCheckout(); }, []);
+
+  if (checkout === "done") return <PaymentDone onContinue={clearCheckout} />;
+
+  const reset = () => { setResult(null); setSaved(null); };
+  const openSaved = (row) => { setSaved({ unlocked: row.unlocked }); setResult(reviveResult(row.result)); };
+
+  return (
+    <>
+      <AccountBar />
+      {result
+        ? <Dashboard data={result} onReset={reset}
+            initiallyUnlocked={saved?.unlocked ?? false} alreadySaved={!!saved} />
+        : <UploadScreen onAnalyze={setResult} onOpenSaved={openSaved} />}
+    </>
+  );
 }
